@@ -1,9 +1,17 @@
-import os
 import json
+import os
+import re
+import sys
 
 from dotenv import load_dotenv
-from langchain_core.messages import SystemMessage, HumanMessage
-from langchain_community.tools.tavily_search import TavilySearchResults
+from langchain_core.messages import HumanMessage, SystemMessage
+
+try:
+    from langchain_tavily import TavilySearch
+    tavily_search = TavilySearch(max_results=5)
+except ImportError:
+    from langchain_community.tools.tavily_search import TavilySearchResults
+    tavily_search = TavilySearchResults(max_results=5)
 
 from orchestrator.llm import get_llm
 
@@ -11,7 +19,21 @@ load_dotenv()
 
 llm = get_llm(temperature=0.2)
 
-tavily_search = TavilySearchResults(max_results=5)
+
+def _extract_clean_json(raw_content) -> str:
+    """Extracts plain JSON string from Gemini's list-of-dicts response and strips markdown fences."""
+    if isinstance(raw_content, list):
+        text = "".join(
+            block.get("text", "")
+            for block in raw_content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    elif isinstance(raw_content, dict):
+        return json.dumps(raw_content, ensure_ascii=False)
+    else:
+        text = str(raw_content)
+
+    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
 
 
 def execute_compliance_check(prompt: str) -> str:
@@ -37,7 +59,12 @@ def execute_compliance_check(prompt: str) -> str:
 
         for query in search_queries:
             results = tavily_search.invoke(query)
-            search_results.extend(results)
+            if isinstance(results, list):
+                search_results.extend(results)
+            elif isinstance(results, dict) and "results" in results:
+                search_results.extend(results["results"])
+            else:
+                search_results.append(results)
 
         # ----------------------------------------------------
         # 2. Convert search results into context for Gemini
@@ -179,15 +206,15 @@ Analyze the request using the retrieved web information.
         # 4. Validate that Gemini returned JSON
         # ----------------------------------------------------
 
-        result = response.content
+        clean_result = _extract_clean_json(response.content)
 
         try:
-            parsed_result = json.loads(result)
+            parsed_result = json.loads(clean_result)
 
             # Return normalized JSON
             return json.dumps(parsed_result, ensure_ascii=False)
 
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
             return json.dumps(
                 {
                     "message": "Compliance analysis returned invalid JSON.",
@@ -202,15 +229,17 @@ Analyze the request using the retrieved web information.
                     "compliance_risks": [],
                     "recommended_actions": [],
                     "sources": [],
-                    "raw_output": result,
-                }
+                    "raw_output": clean_result,
+                },
+                ensure_ascii=False,
             )
 
     except Exception as e:
+        print(f"[COMPLIANCE_AGENT] Error: {e}", file=sys.stderr)
 
         return json.dumps(
             {
-                "message": "Compliance Agent failed.",
+                "message": f"Compliance Agent failed: {str(e)}",
                 "error": str(e),
                 "export_legality": [],
                 "import_legality": [],
@@ -223,5 +252,6 @@ Analyze the request using the retrieved web information.
                 "compliance_risks": [],
                 "recommended_actions": [],
                 "sources": [],
-            }
+            },
+            ensure_ascii=False,
         )

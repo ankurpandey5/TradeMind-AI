@@ -61,50 +61,14 @@
 
 import json
 import os
-import re
 import sys
 import streamlit as st
-
-# ==============================================================================
-# 1. GLOBAL JSON.LOADS SAFE PATCH
-# Prevents `TypeError: the JSON object must be str, bytes or bytearray, not list`
-# inside orchestrator/UI_CONTROLLER when Gemini returns content blocks.
-# ==============================================================================
-_original_json_loads = json.loads
-
-
-def _extract_text_from_blocks(obj):
-    if isinstance(obj, list):
-        # Extract 'text' from Gemini content blocks: [{'type': 'text', 'text': '...'}]
-        extracted = "".join(
-            block.get("text", "")
-            for block in obj
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
-        return extracted if extracted else json.dumps(obj)
-    if isinstance(obj, dict):
-        return json.dumps(obj)
-    return obj
-
-
-def _safe_json_loads(s, *args, **kwargs):
-    normalized = _extract_text_from_blocks(s)
-    if isinstance(normalized, str):
-        normalized = re.sub(
-            r"^```(?:json)?\s*|\s*```$", "", normalized.strip()
-        )
-    return _original_json_loads(normalized, *args, **kwargs)
-
-
-json.loads = _safe_json_loads
-# ==============================================================================
 
 # Absolute Path Fix to Project Root
 root_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
 if root_path not in sys.path:
     sys.path.insert(0, root_path)
 
-# Import the brain using the full package path
 try:
     from orchestrator.src.graph import agentic_brain
 except ImportError as e:
@@ -112,65 +76,44 @@ except ImportError as e:
     st.stop()
 
 
-def normalize_to_str(raw_output) -> str:
-    """Converts Gemini content-block lists or dicts into a clean string."""
-    if isinstance(raw_output, list):
-        text = "".join(
-            block.get("text", "")
-            for block in raw_output
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
-    elif isinstance(raw_output, dict):
-        return json.dumps(raw_output)
-    else:
-        text = str(raw_output)
+def format_signals_for_chat(ui_signals: list, fallback_text: str) -> str:
+    """Formats standardized ui_signals into readable Markdown for Streamlit."""
+    if not ui_signals:
+        return str(fallback_text)
 
-    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    md_parts = []
+    for signal in ui_signals:
+        action = signal.get("action")
+        payload = signal.get("payload", {})
 
+        if payload.get("message"):
+            md_parts.append(f"**{payload['message']}**\n")
 
-def render_agent_response(raw_output) -> str:
-    """Parses JSON opportunities and renders clean cards on the Streamlit frontend."""
-    clean_text = normalize_to_str(raw_output)
+        if action == "add_opportunity":
+            for idx, opp in enumerate(payload.get("opportunities", []), start=1):
+                md_parts.append(f"### {idx}. {opp.get('title', 'Opportunity')} — {opp.get('country', '')}")
+                if "latitude" in opp and "longitude" in opp:
+                    md_parts.append(f"📍 **Coordinates:** `{opp['latitude']}, {opp['longitude']}`")
+                if opp.get("note"):
+                    md_parts.append(f"\n{opp['note']}\n")
+                md_parts.append("---")
 
-    try:
-        data = _original_json_loads(clean_text)
+        elif action == "add_compliance":
+            for key, value in payload.items():
+                if key in ("message", "timestamp") or not value:
+                    continue
+                label = key.replace("_", " ").title()
+                md_parts.append(f"**{label}:**")
+                if isinstance(value, list):
+                    for item in value:
+                        md_parts.append(f"- {item}")
+                else:
+                    md_parts.append(str(value))
+                md_parts.append("")
 
-        if isinstance(data, dict) and "opportunities" in data:
-            md_lines = []
-            if data.get("message"):
-                md_lines.append(f"**{data['message']}**\n")
-
-            for idx, opp in enumerate(data["opportunities"], start=1):
-                title = opp.get("title", "Market Opportunity")
-                country = opp.get("country", "Unknown")
-                note = opp.get("note", "")
-                lat = opp.get("latitude", "")
-                lon = opp.get("longitude", "")
-
-                md_lines.append(f"### {idx}. {title} — {country}")
-                if lat != "" and lon != "":
-                    md_lines.append(f"📍 **Coordinates:** `{lat}, {lon}`")
-                if note:
-                    md_lines.append(f"\n{note}\n")
-                md_lines.append("---")
-
-            formatted_md = "\n".join(md_lines)
-            st.markdown(formatted_md)
-            return formatted_md
-
-        # Valid JSON without 'opportunities' key
-        st.json(data)
-        return f"```json\n{json.dumps(data, indent=2)}\n```"
-
-    except (json.JSONDecodeError, TypeError):
-        # Standard conversational text response
-        st.markdown(clean_text)
-        return clean_text
+    return "\n".join(md_parts) if md_parts else str(fallback_text)
 
 
-# ==============================================================================
-# 2. STREAMLIT UI
-# ==============================================================================
 st.set_page_config(page_title="TradeMind | Brain Lab", layout="wide")
 st.title("🤖 TradeMind Agentic Workstation")
 st.subheader("Neural Test Environment for Agentic Brain Orchestration")
@@ -200,17 +143,17 @@ if prompt := st.chat_input("Enter trade command..."):
 
                 final_state = agentic_brain.invoke(initial_state)
 
-                raw_output = final_state.get(
-                    "agent_raw_output", "Agent failed to respond."
-                )
+                ui_signals = final_state.get("ui_signals", [])
+                raw_output = final_state.get("agent_raw_output", "Agent failed to respond.")
 
-                formatted_markdown = render_agent_response(raw_output)
+                formatted_response = format_signals_for_chat(ui_signals, raw_output)
+                st.markdown(formatted_response)
 
                 with st.expander("📡 Raw UI Signals (Zustand Context)"):
-                    st.json(final_state.get("ui_signals", []))
+                    st.json(ui_signals)
 
                 st.session_state.messages.append(
-                    {"role": "assistant", "content": formatted_markdown}
+                    {"role": "assistant", "content": formatted_response}
                 )
 
             except Exception as e:
