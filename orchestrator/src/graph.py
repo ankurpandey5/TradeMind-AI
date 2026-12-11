@@ -1,60 +1,116 @@
 import datetime
 import json
-import re
 import sys
+from typing import Literal
 
-from langgraph.graph import StateGraph, END
+from langgraph.graph import END, StateGraph
+from pydantic import BaseModel
 
-# Centralized LLM configuration
 from orchestrator.llm import get_llm
-
-# Agent imports
+from orchestrator.agents.utils import extract_clean_json
 from orchestrator.agents.opportunity_finder import execute_opportunity_search
+from orchestrator.agents.buyer_matcher import execute_buyer_search
 from orchestrator.agents.compliance_agent import execute_compliance_check
+from orchestrator.agents.market_research_agent import execute_market_research
+from orchestrator.agents.profitability_agent import execute_profitability_analysis
+from orchestrator.agents.logistics_agent import execute_logistics_plan
+from orchestrator.agents.risk_agent import execute_risk_assessment
+from orchestrator.agents.hs_code_agent import execute_hs_code_classification
 from shared.schemas import AgentState
 
 
 llm = get_llm(temperature=0)
 
+# ============================================================
+# AGENT REGISTRY (SINGLE SOURCE OF TRUTH)
+# ============================================================
+
+AGENT_REGISTRY = {
+    "opportunity_finder": {
+        "executor": execute_opportunity_search,
+        "action": "add_opportunity",
+    },
+    "buyer_matcher": {
+        "executor": execute_buyer_search,
+        "action": "add_buyers",
+    },
+    "compliance_agent": {
+        "executor": execute_compliance_check,
+        "action": "add_compliance",
+    },
+    "market_research_agent": {
+        "executor": execute_market_research,
+        "action": "add_market_research",
+    },
+    "profitability_agent": {
+        "executor": execute_profitability_analysis,
+        "action": "add_profitability",
+    },
+    "logistics_agent": {
+        "executor": execute_logistics_plan,
+        "action": "add_logistics",
+    },
+    "risk_agent": {
+        "executor": execute_risk_assessment,
+        "action": "add_risk",
+    },
+    "hs_code_agent": {
+        "executor": execute_hs_code_classification,
+        "action": "add_hs_code",
+    },
+}
+
 
 # ============================================================
-# HELPER: NORMALIZE GEMINI CONTENT BLOCKS TO CLEAN JSON STRING
+# 1. INTELLIGENT LLM TASK ALLOCATOR
 # ============================================================
 
-def normalize_agent_output(raw_output) -> str:
-    """Extracts plain text from Gemini's list-of-dicts output and strips markdown fences."""
-    if isinstance(raw_output, list):
-        text = "".join(
-            block.get("text", "")
-            for block in raw_output
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
-    elif isinstance(raw_output, dict):
-        return json.dumps(raw_output)
-    else:
-        text = str(raw_output)
-
-    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+class RouteDecision(BaseModel):
+    agent: Literal[
+        "opportunity_finder",
+        "buyer_matcher",
+        "compliance_agent",
+        "market_research_agent",
+        "profitability_agent",
+        "logistics_agent",
+        "risk_agent",
+        "hs_code_agent",
+    ]
 
 
-# ============================================================
-# 1. TASK ALLOCATOR
-# ============================================================
+router_llm = llm.with_structured_output(RouteDecision)
+
 
 def task_allocator(state: AgentState):
+    prompt = state["input_prompt"]
 
-    if "compliance" in state["input_prompt"].lower():
-        return {
-            "target_agent": {
-                "agent": "compliance_agent",
-                "action": "check_compliance"
-            }
-        }
+    routing_prompt = f"""
+You are the Task Allocator for TradeMind-AI. Select the single best specialist agent for the user's request:
+- 'opportunity_finder': finding high-demand countries, export opportunities, or best markets to sell a product.
+- 'buyer_matcher': finding specific foreign buyers, importers, distributors, wholesalers, or retail chains.
+- 'compliance_agent': checking export/import rules, legalities, required documents, certifications, labeling, or restricted goods.
+- 'market_research_agent': analyzing market size, industry trends, competitors, market share, or prevailing prices.
+- 'profitability_agent': calculating export costs, import duties, RoDTEP incentives, margins, or expected profit.
+- 'logistics_agent': planning shipping routes, sea/air freight, ports, Incoterms, transit times, or packaging.
+- 'risk_agent': evaluating political, geopolitical, currency/FX, payment, or supply chain risks.
+- 'hs_code_agent': identifying product HS codes, ITC-HS classification, DGFT export policy, or Export Promotion Councils.
+
+User Request: {prompt}
+"""
+
+    try:
+        decision = router_llm.invoke(routing_prompt)
+        selected_agent = decision.agent
+    except Exception as e:
+        print(f"[ALLOCATOR] Fallback routing due to error: {e}", file=sys.stderr)
+        selected_agent = "opportunity_finder"
+
+    action = AGENT_REGISTRY[selected_agent]["action"]
 
     return {
         "target_agent": {
-            "agent": "opportunity_finder",
-            "action": "add_opportunity"
+            "agent": selected_agent,
+            "action": action,
         }
     }
 
@@ -64,24 +120,15 @@ def task_allocator(state: AgentState):
 # ============================================================
 
 def call_specialized_agent(state: AgentState):
-
     agent = state["target_agent"]["agent"]
+    entry = AGENT_REGISTRY.get(agent)
 
-    if agent == "opportunity_finder":
-        result = execute_opportunity_search(
-            state["input_prompt"]
-        )
-
-    elif agent == "compliance_agent":
-        result = execute_compliance_check(
-            state["input_prompt"]
-        )
-
+    if entry:
+        raw_result = entry["executor"](state["input_prompt"])
     else:
-        result = json.dumps({"message": "No suitable agent found."})
+        raw_result = json.dumps({"message": f"No suitable agent found for '{agent}'."})
 
-    # Normalize immediately so agent_raw_output is always a clean string
-    clean_result = normalize_agent_output(result)
+    clean_result = extract_clean_json(raw_result)
 
     return {
         "agent_raw_output": clean_result
@@ -93,154 +140,39 @@ def call_specialized_agent(state: AgentState):
 # ============================================================
 
 def ui_controller(state: AgentState):
-    """
-    Converts the specialized agent's output into a
-    standardized UI signal for the frontend.
-    """
-
     raw_output = state["agent_raw_output"]
     agent = state["target_agent"]["agent"]
+    action = AGENT_REGISTRY.get(agent, {}).get("action", "unknown")
 
-    print(
-        f"\n[UI_CONTROLLER] Raw output from agent:\n"
-        f"{raw_output}\n",
-        file=sys.stderr
-    )
+    print(f"\n[UI_CONTROLLER] Agent: {agent} | Raw output:\n{raw_output}\n", file=sys.stderr)
 
-    clean_json_str = normalize_agent_output(raw_output)
+    clean_json_str = extract_clean_json(raw_output)
 
     try:
-        # Convert JSON string -> Python dictionary
         parsed_data = json.loads(clean_json_str)
-
-        print(
-            "[UI_CONTROLLER] Successfully parsed JSON:\n"
-            f"{json.dumps(parsed_data, indent=2)}",
-            file=sys.stderr
-        )
-
     except (json.JSONDecodeError, TypeError) as e:
+        print(f"[UI_CONTROLLER] JSON parse error: {e}", file=sys.stderr)
+        parsed_data = {"message": f"{agent} returned unstructured output."}
 
-        print(
-            f"[UI_CONTROLLER] JSON parse error: {e}",
-            file=sys.stderr
-        )
+    if not isinstance(parsed_data, dict):
+        parsed_data = {"message": str(parsed_data)}
 
-        # Different fallback depending on agent
-        if agent == "opportunity_finder":
-            parsed_data = {
-                "message": "Opportunity analysis partially failed.",
-                "opportunities": []
-            }
+    # Attach timestamp uniformly to payload
+    payload = {
+        **parsed_data,
+        "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+    }
 
-        elif agent == "compliance_agent":
-            parsed_data = {
-                "message": "Compliance analysis partially failed.",
-                "export_legality": [],
-                "import_legality": [],
-                "documents": [],
-                "certifications_standards": [],
-                "customs_requirements": [],
-                "duties_taxes": [],
-                "labeling_packaging": [],
-                "restricted_prohibited": [],
-                "compliance_risks": [],
-                "recommended_actions": [],
-                "sources": []
-            }
-
-        else:
-            parsed_data = {
-                "message": "Analysis partially failed."
-            }
-
-    # --------------------------------------------------------
-    # Opportunity Finder UI Signal
-    # --------------------------------------------------------
-
-    if agent == "opportunity_finder":
-
-        signal = {
-            "agent": agent,
-            "action": "add_opportunity",
-            "payload": {
-                "message": parsed_data.get(
-                    "message",
-                    "Scouting complete."
-                ),
-                "opportunities": parsed_data.get(
-                    "opportunities",
-                    []
-                ),
-                "timestamp": datetime.datetime.now(
-                    datetime.UTC
-                ).isoformat()
-            },
-            "status": "success"
-        }
-
-    # --------------------------------------------------------
-    # Compliance Agent UI Signal
-    # --------------------------------------------------------
-
-    elif agent == "compliance_agent":
-
-        signal = {
-            "agent": agent,
-            "action": "add_compliance",
-            "payload": {
-                "message": parsed_data.get(
-                    "message",
-                    "Compliance analysis complete."
-                ),
-                "export_legality": parsed_data.get("export_legality", []),
-                "import_legality": parsed_data.get("import_legality", []),
-                "documents": parsed_data.get("documents", []),
-                "certifications_standards": parsed_data.get("certifications_standards", []),
-                "customs_requirements": parsed_data.get("customs_requirements", []),
-                "duties_taxes": parsed_data.get("duties_taxes", []),
-                "labeling_packaging": parsed_data.get("labeling_packaging", []),
-                "restricted_prohibited": parsed_data.get("restricted_prohibited", []),
-                "compliance_risks": parsed_data.get("compliance_risks", []),
-                "recommended_actions": parsed_data.get("recommended_actions", []),
-                "sources": parsed_data.get("sources", []),
-                "timestamp": datetime.datetime.now(
-                    datetime.UTC
-                ).isoformat()
-            },
-            "status": "success"
-        }
-
-    # --------------------------------------------------------
-    # Unknown Agent
-    # --------------------------------------------------------
-
-    else:
-
-        signal = {
-            "agent": agent,
-            "action": "unknown",
-            "payload": {
-                "message": parsed_data.get(
-                    "message",
-                    "Agent completed the task."
-                ),
-                "timestamp": datetime.datetime.now(
-                    datetime.UTC
-                ).isoformat()
-            },
-            "status": "success"
-        }
-
-    print(
-        "[UI_CONTROLLER] Final signal:\n"
-        f"{json.dumps(signal, indent=2)}",
-        file=sys.stderr
-    )
+    signal = {
+        "agent": agent,
+        "action": action,
+        "payload": payload,
+        "status": "success",
+    }
 
     return {
         "agent_raw_output": clean_json_str,
-        "ui_signals": [signal]
+        "ui_signals": [signal],
     }
 
 
@@ -250,32 +182,24 @@ def ui_controller(state: AgentState):
 
 workflow = StateGraph(AgentState)
 
-# Add nodes
 workflow.add_node("allocator", task_allocator)
 workflow.add_node("specialist", call_specialized_agent)
 workflow.add_node("ui_controller", ui_controller)
 
-# Define workflow
 workflow.set_entry_point("allocator")
 workflow.add_edge("allocator", "specialist")
 workflow.add_edge("specialist", "ui_controller")
 workflow.add_edge("ui_controller", END)
 
-# Compile graph
 agentic_brain = workflow.compile()
 
 
-# ============================================================
-# 5. DIRECT TERMINAL EXECUTION (OPTIONAL)
-# ============================================================
-
 if __name__ == "__main__":
     test_state = {
-        "input_prompt": "Tell me some best opportunity for selling rice",
+        "input_prompt": "Find top rice buyers in Singapore",
         "target_agent": "",
         "agent_raw_output": "",
-        "ui_signals": []
+        "ui_signals": [],
     }
-    final_state = agentic_brain.invoke(test_state)
-    print("\n=== FINAL UI SIGNALS ===")
-    print(json.dumps(final_state["ui_signals"], indent=2))
+    res = agentic_brain.invoke(test_state)
+    print(json.dumps(res["ui_signals"], indent=2))
